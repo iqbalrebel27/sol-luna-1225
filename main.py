@@ -49,6 +49,11 @@ NO_BUY_AFTER = 66
 REBAL_EVERY = 3
 FEE_SLIP = 0.0015         # 10bps fee + 5bps slippage, for ledger only
 SLIP_BPS = 25
+# Exposure-gauge endpoints. CALM_EXPOSURE near 1.0 is the cash-drag
+# mitigation: as soon as basket vol normalises the gauge re-invests
+# almost fully, so cash is only held while stress is actually present.
+CALM_EXPOSURE = 0.98      # basket vol <= 0.8%/bar: nearly fully in
+STRESS_EXPOSURE = 0.35    # basket vol > 3%/bar: cash-when-weak floor
 
 
 def fnum(v, default=None):
@@ -251,14 +256,14 @@ class Bot:
     def exposure_target(self):
         v = self.basket_vol()
         if v <= 0.008:
-            return 0.98
+            return CALM_EXPOSURE
         if v <= 0.014:
             return 0.95
         if v <= 0.020:
             return 0.82
         if v <= 0.030:
             return 0.60
-        return 0.35
+        return STRESS_EXPOSURE
 
     def equity(self):
         eq = self.cash

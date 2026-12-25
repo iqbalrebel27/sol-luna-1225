@@ -31,6 +31,19 @@ FARTCOIN / JITOSOL / POPCAT / RAY / SOL / WETH / WIF).
 Deterministic, stdlib-only Python, NDJSON hello/batch → reply
 protocol with defensive parsing.
 
+## Risk note: cash drag
+
+The volatility gauge deliberately holds cash when basket volatility
+explodes, so in a calm, steadily rising tape the bot can lag a fully
+invested basket — that cash drag is the price of the drawdown cut.
+Mitigation is built into the gauge itself: exposure scales back up
+toward ~98% as soon as realised volatility normalises, the
+trend-confirm gate keeps dip-buys flowing in intact uptrends instead
+of waiting for a perfect washout, and concentration in the best
+3–4 names means the invested portion works harder per dollar. The
+trade-off is intentional: a small, bounded drag in quiet rallies in
+exchange for not being fully exposed when the gauge reads stress.
+
 ## Run
 
 ```sh
