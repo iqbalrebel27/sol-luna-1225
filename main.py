@@ -19,16 +19,25 @@ Idea (deliberately unlike a breakout/washout/anchor bot):
     min-trades pacer guarantees the >=8 trade guardrail, and no new
     buys after bar 66 so the book can settle into the finish.
 
-Protocol (NDJSON on stdin/stdout):
-  in : {"type":"hello", ...} / {"type":"batch","seq":n,"bars":[...]}
-       / {"type":"done"}
-  out: {"type":"reply","seq":n,"orders":[...]}
-  buy : {"side":"buy","client_id":...,"symbol":...,
-         "notional_quote_units":int micro-USDC,"max_slippage_bps":int}
-  sell: {"side":"sell","client_id":...,"symbol":...,
-         "qty":str,"max_slippage_bps":int}
-Parsing is defensive: unknown fields are ignored, malformed lines are
-skipped, account state is synced whenever the harness provides it.
+Protocol (bars-replay/v1, NDJSON on stdin/stdout):
+  in : hello{symbols[{symbol,price_scale,qty_scale}],
+             capital{quote_units,quote_scale},
+             fees{min_notional_quote_units},warmup_bars}
+       batch{seq,bars[{symbol,o,h,l,c}],fills,
+             account{cash_quote_units,equity_quote_units,
+                     positions[{symbol,qty,cost_quote_units}]}}
+       done
+  out: {"type":"reply","seq":n,"orders":[...]} for EVERY batch,
+       warm-up batches included (empty orders while trading closed).
+  Scales are decimal exponents: bar prices are integer units of
+  10**-price_scale, position/order qty are integer units of
+  10**-qty_scale, cash/notional are integer units of
+  10**-quote_scale. Order qty and notional_quote_units are sent as
+  STRINGS of those integer units (never JSON numbers, never decimal
+  quantities) -- the harness line protocol is schema-strict.
+Parsing is defensive: unknown fields are ignored, malformed lines
+never crash the loop, account state is synced authoritatively
+whenever the harness provides it.
 Stdlib only, fully deterministic (sorted symbols, no clocks/random).
 """
 import json
@@ -119,39 +128,143 @@ class Bot:
         self.pending_buy = {}   # symbol -> notional sent last bar
         self.pending_sell = {}  # symbol -> qty sent last bar
         self.cooldown = {}      # symbol -> bar until which rebuy is blocked
+        # wire scales (decimal exponents) + harness limits, from hello
+        self.price_scale = {s: 6 for s in SYMBOLS}
+        self.qty_scale = {s: 6 for s in SYMBOLS}
+        self.qty_units = {s: 0 for s in SYMBOLS}  # exact held units
+        self.quote_scale = 6
+        self.min_notional = 25.0     # quote currency; raised by hello fees
+        self.warmup = 0              # batches with seq < warmup: no trading
+        self.equity_hint = 0.0       # harness equity when provided
 
     # ---------- harness state sync (defensive) ----------
+    def _ensure_symbol(self, sym):
+        if sym not in self.closes:
+            self.closes[sym] = []
+            self.qty[sym] = 0.0
+            self.avg[sym] = 0.0
+            self.peak[sym] = 0.0
+            self.price_scale.setdefault(sym, 6)
+            self.qty_scale.setdefault(sym, 6)
+            self.qty_units.setdefault(sym, 0)
+
+    def _price(self, sym, raw):
+        """Wire price: integer units of 10**-price_scale (string or
+        int). A float with a fraction is already a plain price."""
+        if isinstance(raw, float) and raw != int(raw):
+            return raw if math.isfinite(raw) else None
+        v = fnum(raw)
+        if v is None:
+            return None
+        return v / (10 ** self.price_scale.get(sym, 6))
+
+    def ingest_bar(self, b):
+        if not isinstance(b, dict):
+            return False
+        sym = b.get("symbol") or b.get("s")
+        if not isinstance(sym, str) or not sym:
+            return False
+        raw = b.get("c", b.get("close", b.get("price")))
+        self._ensure_symbol(sym)
+        px = self._price(sym, raw)
+        if px and px > 0:
+            self.closes[sym].append(px)
+            return True
+        return False
+
+    def on_hello(self, msg):
+        cap = msg.get("capital")
+        if isinstance(cap, dict):
+            qs = fnum(cap.get("quote_scale"))
+            if qs is not None and 0 <= qs <= 18:
+                self.quote_scale = int(qs)
+            units = fnum(cap.get("quote_units"))
+            if units and units > 0:
+                self.cash = units / (10 ** self.quote_scale)
+        fees = msg.get("fees")
+        if isinstance(fees, dict):
+            mn = fnum(fees.get("min_notional_quote_units"))
+            if mn and mn > 0:
+                self.min_notional = max(
+                    25.0, mn / (10 ** self.quote_scale))
+        syms = msg.get("symbols")
+        if isinstance(syms, list):
+            for s in syms:
+                if isinstance(s, str):
+                    self._ensure_symbol(s)
+                elif isinstance(s, dict) and isinstance(
+                        s.get("symbol"), str):
+                    sym = s["symbol"]
+                    self._ensure_symbol(sym)
+                    for key, store in (("price_scale", self.price_scale),
+                                       ("qty_scale", self.qty_scale)):
+                        v = fnum(s.get(key))
+                        if v is not None and 0 <= v <= 18:
+                            store[sym] = int(v)
+        warm = msg.get("warmup_bars")
+        if isinstance(warm, (int, float)) and not isinstance(warm, bool):
+            self.warmup = max(0, int(warm))   # seq < warmup: no trading
+        elif isinstance(warm, list):          # history bars in hello
+            for b in warm:
+                if isinstance(b, dict) and isinstance(
+                        b.get("bars"), list):
+                    for sub in b["bars"]:
+                        self.ingest_bar(sub)
+                else:
+                    self.ingest_bar(b)
+        hist = msg.get("history")
+        if isinstance(hist, list):
+            for b in hist:
+                self.ingest_bar(b)
+
     def sync_account(self, msg):
-        for key in ("cash", "quote_balance", "quote", "balance", "usdc"):
-            v = fnum(msg.get(key))
-            if v is not None and v >= 0:
-                self.cash = v
-                break
-        pos = msg.get("positions") or msg.get("holdings")
-        items = []
-        if isinstance(pos, dict):
-            items = list(pos.items())
-        elif isinstance(pos, list):
+        """Authoritative account sync. Returns True when the harness
+        gave an account block (then the local pending ledger must not
+        be applied on top of it)."""
+        acct = msg.get("account")
+        if not isinstance(acct, dict):
+            return False
+        q = 10 ** self.quote_scale
+        cash = fnum(acct.get("cash_quote_units"))
+        if cash is not None and cash >= 0:
+            self.cash = cash / q
+        eq = fnum(acct.get("equity_quote_units"))
+        if eq is not None and eq > 0:
+            self.equity_hint = eq / q
+        pos = acct.get("positions")
+        held = {}
+        if isinstance(pos, list):
             for p in pos:
-                if isinstance(p, dict) and p.get("symbol") in self.qty:
-                    items.append((p["symbol"], p))
-        for sym, p in items:
-            if sym not in self.qty:
+                if isinstance(p, dict) and isinstance(
+                        p.get("symbol"), str):
+                    held[p["symbol"]] = p
+        elif isinstance(pos, dict):
+            held = {k: v for k, v in pos.items()
+                    if isinstance(v, dict)}
+        for sym in list(self.qty):
+            p = held.get(sym)
+            if p is None:
+                self.qty[sym] = 0.0
+                self.qty_units[sym] = 0
+                self.avg[sym] = 0.0
+                self.peak[sym] = 0.0
                 continue
-            if isinstance(p, dict):
-                q = fnum(p.get("qty", p.get("quantity", p.get("amount"))))
-                a = fnum(p.get("avg_price", p.get("avg", p.get("entry_price"))))
-            else:
-                q, a = fnum(p), None
-            if q is not None and q >= 0:
-                self.qty[sym] = q
-                if a:
-                    self.avg[sym] = a
-                elif q > 0 and self.avg[sym] == 0 and self.closes[sym]:
-                    self.avg[sym] = self.closes[sym][-1]
-                if q == 0:
-                    self.avg[sym] = 0.0
-                    self.peak[sym] = 0.0
+            units = fnum(p.get("qty", p.get("quantity")))
+            if units is None or units < 0:
+                continue
+            units = int(units)
+            self.qty_units[sym] = units
+            self.qty[sym] = units / (10 ** self.qty_scale.get(sym, 6))
+            cost = fnum(p.get("cost_quote_units"))
+            if cost is not None and cost > 0 and self.qty[sym] > 0:
+                self.avg[sym] = (cost / q) / self.qty[sym]
+            elif self.qty[sym] > 0 and self.avg[sym] == 0 \
+                    and self.closes[sym]:
+                self.avg[sym] = self.closes[sym][-1]
+            if units == 0:
+                self.avg[sym] = 0.0
+                self.peak[sym] = 0.0
+        return True
 
     def apply_pending(self):
         """Settle last bar's orders into the local ledger at latest close
@@ -246,7 +359,7 @@ class Bot:
 
     def basket_vol(self):
         vols = []
-        for s in SYMBOLS:
+        for s in sorted(self.closes):
             c = self.closes[s]
             if len(c) >= 13:
                 rets = [c[i] / c[i - 1] - 1.0 for i in range(len(c) - 12, len(c))]
@@ -266,8 +379,10 @@ class Bot:
         return STRESS_EXPOSURE
 
     def equity(self):
+        if self.equity_hint > 0:
+            return max(self.equity_hint, 1.0)
         eq = self.cash
-        for s in SYMBOLS:
+        for s in self.qty:
             if self.qty[s] > 0 and self.closes[s]:
                 eq += self.qty[s] * self.closes[s][-1]
         return max(eq, 1.0)
@@ -279,24 +394,36 @@ class Bot:
 
     def make_buy(self, sym, notional):
         notional = round(notional, 2)
-        if notional < 25.0:
+        if notional < self.min_notional:
+            return None
+        units = int(round(notional * (10 ** self.quote_scale)))
+        if units <= 0:
             return None
         self.pending_buy[sym] = self.pending_buy.get(sym, 0.0) + notional
         self.trades += 1
         return {"side": "buy", "client_id": self.next_id(sym), "symbol": sym,
-                "notional_quote_units": int(round(notional * 1_000_000)),
+                "notional_quote_units": str(units),
                 "max_slippage_bps": SLIP_BPS}
 
     def make_sell(self, sym, qty):
         qty = min(qty, self.qty[sym])
         if qty <= 0 or (self.closes[sym] and qty * self.closes[sym][-1] < 10.0):
             return None
+        # integer qty units as a string; a full exit sells the exact
+        # held units the harness reported (no dust, never over)
+        scale = 10 ** self.qty_scale.get(sym, 6)
+        if qty >= 0.999 * self.qty[sym] and self.qty_units.get(sym, 0) > 0:
+            units = self.qty_units[sym]
+        else:
+            units = int(qty * scale)
+        if units <= 0:
+            return None
         self.pending_sell[sym] = self.pending_sell.get(sym, 0.0) + qty
         if qty >= 0.9 * self.qty[sym]:
             self.cooldown[sym] = self.bar + 6   # no instant re-entry churn
         self.trades += 1
         return {"side": "sell", "client_id": self.next_id(sym), "symbol": sym,
-                "qty": ("%.10f" % qty).rstrip("0").rstrip("."),
+                "qty": str(units),
                 "max_slippage_bps": SLIP_BPS}
 
     # ---------- main step ----------
@@ -308,22 +435,28 @@ class Bot:
         elif isinstance(bars, dict):
             for sym, b in bars.items():
                 if isinstance(b, dict):
-                    rows.append(dict(b, symbol=sym))
+                    rows.append(dict(b, symbol=b.get("symbol") or sym))
         seen = set()
         for b in rows:
             sym = b.get("symbol") or b.get("s")
-            px = fnum(b.get("close", b.get("c", b.get("price"))))
-            if sym in self.closes and px and px > 0 and sym not in seen:
-                self.closes[sym].append(px)
+            if isinstance(sym, str) and sym not in seen \
+                    and self.ingest_bar(b):
                 seen.add(sym)
+        seq = msg.get("seq")
+        if isinstance(seq, (int, float)) and not isinstance(seq, bool) \
+                and seq < self.warmup:
+            return []          # warm-up: record bars, trading closed
         if not seen:
             return []          # junk/empty batch: no state change
         self.bar += 1
-        self.apply_pending()
-        self.sync_account(msg)
+        if not self.sync_account(msg):
+            self.apply_pending()
+        else:
+            self.pending_buy.clear()
+            self.pending_sell.clear()
         orders = []
 
-        feats = {s: self.features(s) for s in SYMBOLS}
+        feats = {s: self.features(s) for s in sorted(self.closes)}
         feats = {s: f for s, f in feats.items() if f}
         if not feats:
             return orders
@@ -333,7 +466,7 @@ class Bot:
 
         # --- exits every bar: stop / trail / reversion target ---
         sold = set()
-        for s in sorted(SYMBOLS):
+        for s in sorted(self.qty):
             if self.qty[s] <= 0 or s not in feats:
                 continue
             px = feats[s]["px"]
@@ -363,7 +496,7 @@ class Bot:
         if self.bar > NO_BUY_AFTER:
             return orders[:MAX_ORDERS]
 
-        held = [s for s in SYMBOLS if self.qty[s] > 0 and s not in sold]
+        held = [s for s in sorted(self.qty) if self.qty[s] > 0 and s not in sold]
         # drop held names whose gauge collapsed, freeing slots
         for s in list(held):
             if s in feats and scores[s] < -1.2 and len(orders) < MAX_ORDERS:
@@ -437,11 +570,11 @@ class Bot:
             want = targets[s] * eq - cur_val
             if want < 0.06 * eq and self.qty[s] > 0:
                 continue                      # avoid churn
-            if want < 25.0:
+            if want < self.min_notional:
                 continue
             notional = min(want, cash_avail * 0.995,
                            MAX_NAME * eq - cur_val)
-            if notional < 25.0:
+            if notional < self.min_notional:
                 continue
             o = self.make_buy(s, notional)
             if o:
@@ -467,30 +600,20 @@ def main():
         if mtype == "done":
             break
         if mtype == "hello":
-            bot.sync_account(msg)
-            syms = msg.get("symbols")
-            if isinstance(syms, list):
-                for s in syms:
-                    if isinstance(s, str) and s not in bot.closes:
-                        bot.closes[s] = []
-                        bot.qty[s] = 0.0
-                        bot.avg[s] = 0.0
-                        bot.peak[s] = 0.0
-            hist = msg.get("history") or msg.get("bars")
-            if isinstance(hist, list):
-                for b in hist:
-                    if isinstance(b, dict):
-                        sym = b.get("symbol") or b.get("s")
-                        px = fnum(b.get("close", b.get("c", b.get("price"))))
-                        if sym in bot.closes and px and px > 0:
-                            bot.closes[sym].append(px)
+            try:
+                bot.on_hello(msg)
+            except Exception:
+                pass           # a hello must never kill the loop
             continue
         if mtype == "batch":
-            seq = msg.get("seq", bot.bar + 1)
+            try:
+                seq = int(msg.get("seq"))
+            except (TypeError, ValueError):
+                seq = bot.bar + bot.warmup
             try:
                 orders = bot.step(msg)
             except Exception:
-                orders = []
+                orders = []    # still reply: protocol over strategy
             out.write(json.dumps({"type": "reply", "seq": seq,
                                   "orders": orders},
                                  separators=(",", ":"), sort_keys=True) + "\n")

@@ -28,8 +28,11 @@ FARTCOIN / JITOSOL / POPCAT / RAY / SOL / WETH / WIF).
   min-trades pacer for the ≥8-trade guardrail, no new buys after
   bar 66.
 
-Deterministic, stdlib-only Python, NDJSON hello/batch → reply
-protocol with defensive parsing.
+Deterministic, stdlib-only Python. Wire protocol is bars-replay/v1:
+hello carries per-symbol price/qty scales, capital and fee limits;
+batch bars and account balances are scaled integer units; every
+batch (warm-up included) gets a reply, and order `qty` /
+`notional_quote_units` are sent as strings of integer units.
 
 ## Risk note: cash drag
 
